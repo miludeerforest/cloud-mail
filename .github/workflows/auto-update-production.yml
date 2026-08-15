@@ -145,7 +145,7 @@ jobs:
   report-review:
     name: Report review or migration block
     needs: plan
-    if: ${{ needs.plan.outputs.decision != 'no_change' }}
+    if: ${{ needs.plan.outputs.decision != 'no_change' && (github.event_name == 'schedule' || inputs.mode == 'check' || inputs.mode == '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
