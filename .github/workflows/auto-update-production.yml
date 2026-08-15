@@ -50,6 +50,7 @@ jobs:
       should_build: ${{ steps.classify.outputs.should_build }}
       should_deploy: ${{ steps.classify.outputs.should_deploy }}
       classification_json: ${{ steps.classify.outputs.classification_json }}
+      plan_reason: ${{ steps.classify.outputs.plan_reason }}
     steps:
       - name: Checkout automation control repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -114,19 +115,27 @@ jobs:
           fi
 
           DECISION=$(jq -r '.decision' "$CLASSIFICATION")
-          SHOULD_BUILD=false
-          if [ "$CHANGED" = "true" ] && [ "$DECISION" != "hard_blocked" ]; then
-            SHOULD_BUILD=true
-          fi
-
-          SHOULD_DEPLOY=false
-          if [ "$REQUESTED_MODE" = "deploy" ]; then
-            [ "$WORKFLOW_REF" = "refs/heads/main" ] || { echo "deploy is allowed only from refs/heads/main"; exit 1; }
-            [ -n "$REQUESTED_TAG" ] && [ -n "$REQUESTED_SHA" ] || { echo "deploy requires release_tag and release_sha"; exit 1; }
-            [ "$REQUESTED_TAG" = "$CANDIDATE_TAG" ] && [ "$REQUESTED_SHA" = "$CANDIDATE_SHA" ] || { echo "requested tag/SHA did not resolve to the same immutable release"; exit 1; }
-            [ "$CHANGED" = "true" ] && [ "$DECISION" = "requires_review" ] || { echo "only a changed code release can be manually deployed"; exit 1; }
-            SHOULD_DEPLOY=true
-          fi
+          PLAN_INPUT="$RUNNER_TEMP/plan-input.json"
+          PLAN_OUTPUT="$RUNNER_TEMP/plan.json"
+          export PLAN_INPUT REQUESTED_MODE REQUESTED_TAG REQUESTED_SHA WORKFLOW_REF CANDIDATE_TAG CANDIDATE_SHA CHANGED DECISION
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const bool = (value) => value === "true";
+          fs.writeFileSync(process.env.PLAN_INPUT, JSON.stringify({
+            changed: bool(process.env.CHANGED),
+            decision: process.env.DECISION,
+            requestedMode: process.env.REQUESTED_MODE,
+            workflowRef: process.env.WORKFLOW_REF,
+            requestedTag: process.env.REQUESTED_TAG,
+            requestedSha: process.env.REQUESTED_SHA,
+            candidateTag: process.env.CANDIDATE_TAG,
+            candidateSha: process.env.CANDIDATE_SHA,
+          }));
+          NODE
+          node ops/production/plan-release.mjs --input "$PLAN_INPUT" --output "$PLAN_OUTPUT"
+          SHOULD_BUILD=$(jq -r '.shouldBuild' "$PLAN_OUTPUT")
+          SHOULD_DEPLOY=$(jq -r '.shouldDeploy' "$PLAN_OUTPUT")
+          PLAN_REASON=$(jq -r '.reason' "$PLAN_OUTPUT")
 
           {
             echo "candidate_tag=$CANDIDATE_TAG"
@@ -137,6 +146,7 @@ jobs:
             echo "decision=$DECISION"
             echo "should_build=$SHOULD_BUILD"
             echo "should_deploy=$SHOULD_DEPLOY"
+            echo "plan_reason=$PLAN_REASON"
             echo "classification_json=$(jq -c '{decision,reasons,changedFiles}' "$CLASSIFICATION")"
           } >> "$GITHUB_OUTPUT"
 
@@ -263,6 +273,9 @@ jobs:
     environment: production
     permissions:
       contents: read
+    outputs:
+      active_version_id: ${{ steps.capture-active.outputs.version_id }}
+      active_deployment_id: ${{ steps.capture-active.outputs.deployment_id }}
     steps:
       - name: Checkout automation control repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -326,6 +339,7 @@ jobs:
           echo "Active 100% deployment captured for rollback."
 
       - name: Deploy reviewed release without streaming Wrangler output
+        id: capture-active
         working-directory: control
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -345,6 +359,12 @@ jobs:
           fi
           (cd "$CANDIDATE/mail-worker" && pnpm exec wrangler deployments status --name "$WORKER_NAME" --json > "$RUNNER_TEMP/active-after.json" 2>"$RUNNER_TEMP/active-after.stderr")
           node ops/production/select-active-deployment.mjs --input "$RUNNER_TEMP/active-after.json" > "$RUNNER_TEMP/active-after-selection.json"
+          ACTIVE_DEPLOYMENT_ID=$(jq -r '.deploymentId' "$RUNNER_TEMP/active-after-selection.json")
+          ACTIVE_VERSION_ID=$(jq -r '.versionId' "$RUNNER_TEMP/active-after-selection.json")
+          {
+            echo "deployment_id=$ACTIVE_DEPLOYMENT_ID"
+            echo "version_id=$ACTIVE_VERSION_ID"
+          } >> "$GITHUB_OUTPUT"
           echo "Reviewed release deployed; active deployment captured."
 
       - name: Verify exact candidate and rollback on failure
@@ -419,8 +439,12 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
           CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
+          DEPLOYED_VERSION_ID: ${{ needs.deploy.outputs.active_version_id }}
+          DEPLOYMENT_ID: ${{ needs.deploy.outputs.active_deployment_id }}
         run: |
           node ops/production/record-deployment.mjs \
             --lock ops/production/upstream.lock.json \
             --tag "$CANDIDATE_TAG" \
-            --sha "$CANDIDATE_SHA"
+            --sha "$CANDIDATE_SHA" \
+            --worker-version-id "$DEPLOYED_VERSION_ID" \
+            --deployment-id "$DEPLOYMENT_ID"

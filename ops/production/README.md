@@ -57,3 +57,9 @@ env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID \
 ```
 
 Do not assume that Wrangler's `--dry-run` is safe while credentials are present: a credentialed local run can upload preview versions or alter deployment metadata. The CI build job fails closed if either Cloudflare credential is present; only the capture, deploy, verification, and rollback steps receive the production credentials.
+
+## 2026-08-15 incident note
+
+During local validation, Worker versions 23–25 were uploaded outside the intended reviewed-deploy path and temporarily became active without the production D1/KV/AI bindings. Cloudflare audit logs attribute the uploads to the local Cloudflare user-token actor; the exact external process that issued the 14:08 UTC upload remains unidentified. The GitHub no-op workflow and `verify-production.mjs` were read-only at that time.
+
+Production was restored to Worker version `7349c83a-a72b-4cc0-88ad-0d471676e39e` at 100% traffic, with deployment `63517a82-1678-4c9a-b37f-f5a0ce88a040`, both cron schedules, unchanged D1 row counts, and passing smoke checks. JWT rotation was recommended after the earlier exposure but was explicitly declined to preserve existing sessions; no rotation is performed by this repository.

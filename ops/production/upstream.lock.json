@@ -7,5 +7,7 @@
   "d1DatabaseName": "mail-ainima",
   "d1DatabaseId": "b9df50ec-3b09-444e-9d69-4939b723cd91",
   "kvNamespaceId": "518725da9f1c440abe89ef14cff20b9f",
+  "lastDeployedWorkerVersionId": "7349c83a-a72b-4cc0-88ad-0d471676e39e",
+  "lastDeployedDeploymentId": "63517a82-1678-4c9a-b37f-f5a0ce88a040",
   "notes": "Production baseline after the audited v3.0.0 deployment. The fork is an automation control repository; production source is checked out from this immutable upstream commit."
 }

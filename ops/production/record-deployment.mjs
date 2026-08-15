@@ -5,10 +5,10 @@ import { updateLock } from "./update-lock.mjs";
 
 const THIS_FILE = path.resolve(fileURLToPath(import.meta.url));
 
-function argValue(argv, name) {
+function argValue(argv, name, required = true) {
   const index = argv.indexOf(name);
   const value = index >= 0 ? argv[index + 1] : undefined;
-  if (!value) throw new Error(`Missing ${name}`);
+  if (required && !value) throw new Error(`Missing ${name}`);
   return value;
 }
 
@@ -31,12 +31,14 @@ async function main(argv = process.argv.slice(2)) {
   const lockPath = path.resolve(argValue(argv, "--lock"));
   const tag = argValue(argv, "--tag");
   const sha = argValue(argv, "--sha");
+  const workerVersionId = argValue(argv, "--worker-version-id", false);
+  const deploymentId = argValue(argv, "--deployment-id", false);
   const token = process.env.GITHUB_TOKEN;
   const repository = process.env.GITHUB_REPOSITORY;
   if (!token || !repository) throw new Error("GITHUB_TOKEN and GITHUB_REPOSITORY are required");
 
   const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-  const next = updateLock(lock, { tag, sha });
+  const next = updateLock(lock, { tag, sha, workerVersionId, deploymentId });
   const filePath = "ops/production/upstream.lock.json";
   const api = `https://api.github.com/repos/${repository}/contents/${filePath}`;
   const current = await githubJson(`${api}?ref=main`, token);

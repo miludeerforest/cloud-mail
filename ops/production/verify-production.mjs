@@ -17,21 +17,37 @@ function requireEnv(name) {
   return process.env[name];
 }
 
-async function cloudflareJson(url, token, options = {}) {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      authorization: `Bearer ${token}`,
-      accept: "application/json",
-      ...(options.body ? { "content-type": "application/json" } : {}),
-      ...(options.headers || {}),
-    },
-  });
+async function parseCloudflareResponse(response) {
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.success === false) {
     throw new Error(`Cloudflare API ${response.status} failed`);
   }
   return body;
+}
+
+export async function cloudflareGet(url, token, fetchImpl = fetch) {
+  return parseCloudflareResponse(await fetchImpl(url, {
+    method: "GET",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/json",
+    },
+  }));
+}
+
+export async function d1ReadQuery({ accountId, databaseId, token, sql, fetchImpl = fetch }) {
+  const normalizedSql = sql.trim().replace(/;$/, "").trim();
+  assert(/^(?:SELECT|PRAGMA)\b/i.test(normalizedSql) && !normalizedSql.includes(";"), "only a single read-only D1 statement is allowed");
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
+  return parseCloudflareResponse(await fetchImpl(url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ sql: normalizedSql }),
+  }));
 }
 
 function assert(condition, message) {
@@ -51,11 +67,7 @@ export function verifyActiveCandidate({ deployment, versions, expectedCommit, re
 }
 
 async function d1Query({ accountId, databaseId, token, sql }) {
-  const body = await cloudflareJson(
-    `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`,
-    token,
-    { method: "POST", body: JSON.stringify({ sql }) },
-  );
+  const body = await d1ReadQuery({ accountId, databaseId, token, sql });
   return body.result?.[0]?.results || [];
 }
 
@@ -83,11 +95,11 @@ export async function verifyProduction({
 }) {
   const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
   const [settingsBody, versionsBody, domainsBody, schedulesBody, deploymentsBody] = await Promise.all([
-    cloudflareJson(`${base}/workers/scripts/${workerName}/settings`, token),
-    cloudflareJson(`${base}/workers/scripts/${workerName}/versions`, token),
-    cloudflareJson(`${base}/workers/domains`, token),
-    cloudflareJson(`${base}/workers/scripts/${workerName}/schedules`, token),
-    cloudflareJson(`${base}/workers/scripts/${workerName}/deployments`, token),
+    cloudflareGet(`${base}/workers/scripts/${workerName}/settings`, token),
+    cloudflareGet(`${base}/workers/scripts/${workerName}/versions`, token),
+    cloudflareGet(`${base}/workers/domains`, token),
+    cloudflareGet(`${base}/workers/scripts/${workerName}/schedules`, token),
+    cloudflareGet(`${base}/workers/scripts/${workerName}/deployments`, token),
   ]);
   const settings = settingsBody.result || {};
   let bindings = settings.bindings || [];
@@ -107,7 +119,7 @@ export async function verifyProduction({
     });
     activeDeployment = activeResult.activeDeployment;
     activeVersion = activeResult.activeVersion;
-    const activeVersionBody = await cloudflareJson(
+    const activeVersionBody = await cloudflareGet(
       `${base}/workers/scripts/${workerName}/versions/${activeVersion.id}`,
       token,
     );
