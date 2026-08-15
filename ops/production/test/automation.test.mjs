@@ -3,6 +3,7 @@ import test from "node:test";
 import { classifyChangedFiles } from "../classify-update.mjs";
 import { resolveFromLock } from "../resolve-release.mjs";
 import { selectActiveDeployment } from "../select-active-deployment.mjs";
+import { verifyActiveCandidate } from "../verify-production.mjs";
 import { updateLock } from "../update-lock.mjs";
 
 test("unchanged source has no deployment decision", () => {
@@ -50,6 +51,50 @@ test("single 100% traffic returns the exact active version", () => {
   assert.deepEqual(
     selectActiveDeployment({ id: "deployment", versions: [{ version_id: "a", percentage: 100 }] }),
     { deploymentId: "deployment", versionId: "a", percentage: 100 },
+  );
+});
+
+const candidateCommit = "a".repeat(40);
+
+test("active candidate verification accepts the exact active version and commit", () => {
+  const result = verifyActiveCandidate({
+    deployment: { id: "deployment", versions: [{ version_id: "v1", percentage: 100 }] },
+    versions: [{ id: "v1", annotations: { "workers/message": `reviewed ${candidateCommit}` } }],
+    expectedCommit: candidateCommit,
+  });
+  assert.equal(result.activeDeployment.versionId, "v1");
+});
+
+test("active candidate verification rejects a wrong commit", () => {
+  assert.throws(
+    () => verifyActiveCandidate({
+      deployment: { id: "deployment", versions: [{ version_id: "v1", percentage: 100 }] },
+      versions: [{ id: "v1", annotations: { "workers/message": `reviewed ${candidateCommit}` } }],
+      expectedCommit: "b".repeat(40),
+    }),
+    /candidate commit/,
+  );
+});
+
+test("active candidate verification rejects missing version metadata", () => {
+  assert.throws(
+    () => verifyActiveCandidate({
+      deployment: { id: "deployment", versions: [{ version_id: "v1", percentage: 100 }] },
+      versions: [],
+      expectedCommit: candidateCommit,
+    }),
+    /metadata missing/,
+  );
+});
+
+test("active candidate verification rejects split traffic", () => {
+  assert.throws(
+    () => verifyActiveCandidate({
+      deployment: { id: "deployment", versions: [{ version_id: "v1", percentage: 80 }, { version_id: "v2", percentage: 20 }] },
+      versions: [{ id: "v1", annotations: { "workers/message": `reviewed ${candidateCommit}` } }],
+      expectedCommit: candidateCommit,
+    }),
+    /single 100%/,
   );
 });
 

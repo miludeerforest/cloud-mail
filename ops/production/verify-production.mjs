@@ -38,6 +38,18 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+export function verifyActiveCandidate({ deployment, versions, expectedCommit, requireCandidate = true }) {
+  const activeDeployment = selectActiveDeployment(deployment);
+  const activeVersion = versions.find((item) => item.id === activeDeployment.versionId);
+  assert(activeVersion, "active deployment version metadata missing");
+  if (requireCandidate || expectedCommit) {
+    assert(expectedCommit && /^[0-9a-f]{40}$/.test(expectedCommit), "candidate commit is required for active verification");
+    const message = activeVersion.annotations?.["workers/message"] || "";
+    assert(message.includes(expectedCommit), "active deployment does not identify the candidate commit");
+  }
+  return { activeDeployment, activeVersion };
+}
+
 async function d1Query({ accountId, databaseId, token, sql }) {
   const body = await cloudflareJson(
     `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`,
@@ -67,30 +79,40 @@ export async function verifyProduction({
   databaseId,
   kvNamespaceId,
   expectedCommit,
-  expectedVersionId,
   activeDeploymentPath,
 }) {
   const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
-  const [settingsBody, versionsBody, domainsBody, schedulesBody] = await Promise.all([
+  const [settingsBody, versionsBody, domainsBody, schedulesBody, deploymentsBody] = await Promise.all([
     cloudflareJson(`${base}/workers/scripts/${workerName}/settings`, token),
     cloudflareJson(`${base}/workers/scripts/${workerName}/versions`, token),
     cloudflareJson(`${base}/workers/domains`, token),
     cloudflareJson(`${base}/workers/scripts/${workerName}/schedules`, token),
+    cloudflareJson(`${base}/workers/scripts/${workerName}/deployments`, token),
   ]);
   const settings = settingsBody.result || {};
-  const bindings = settings.bindings || [];
+  let bindings = settings.bindings || [];
   const versions = versionsBody.result?.items || [];
   const latest = [...versions].sort((a, b) => (a.number || 0) - (b.number || 0)).at(-1);
   let activeDeployment = null;
-  if (activeDeploymentPath) {
-    activeDeployment = selectActiveDeployment(JSON.parse(fs.readFileSync(activeDeploymentPath, "utf8")));
-    assert(expectedVersionId && activeDeployment.versionId === expectedVersionId, "active deployment version mismatch");
-    const activeVersion = versions.find((item) => item.id === activeDeployment.versionId);
-    assert(activeVersion, "active deployment version metadata missing");
-    if (expectedCommit) {
-      const message = activeVersion.annotations?.["workers/message"] || "";
-      assert(message.includes(expectedCommit), "active deployment does not identify the candidate commit");
-    }
+  let activeVersion = null;
+  const deploymentPayload = activeDeploymentPath
+    ? JSON.parse(fs.readFileSync(activeDeploymentPath, "utf8"))
+    : deploymentsBody.result?.deployments?.[0];
+  if (deploymentPayload) {
+    const activeResult = verifyActiveCandidate({
+      deployment: deploymentPayload,
+      versions,
+      expectedCommit,
+      requireCandidate: Boolean(activeDeploymentPath),
+    });
+    activeDeployment = activeResult.activeDeployment;
+    activeVersion = activeResult.activeVersion;
+    const activeVersionBody = await cloudflareJson(
+      `${base}/workers/scripts/${workerName}/versions/${activeVersion.id}`,
+      token,
+    );
+    bindings = activeVersionBody.result?.resources?.bindings || [];
+    assert(bindings.length > 0, "active version binding metadata missing");
   }
   const domains = domainsBody.result || [];
   const schedules = (schedulesBody.result?.schedules || [])
@@ -143,6 +165,7 @@ export async function verifyProduction({
     worker: workerName,
     domain,
     latest_version: latest ? { id: latest.id, number: latest.number, annotations: latest.annotations || {} } : null,
+    active_version: activeVersion ? { id: activeVersion.id, number: activeVersion.number, annotations: activeVersion.annotations || {} } : null,
     active_deployment: activeDeployment,
     bindings: bindings.map((item) => ({ name: item.name, type: item.type, id: item.id, database_id: item.database_id, namespace_id: item.namespace_id })),
     schedules,
@@ -163,11 +186,10 @@ async function main(argv = process.argv.slice(2)) {
     databaseId: process.env.D1_DATABASE_ID || "b9df50ec-3b09-444e-9d69-4939b723cd91",
     kvNamespaceId: process.env.KV_NAMESPACE_ID || "518725da9f1c440abe89ef14cff20b9f",
     expectedCommit: process.env.EXPECTED_COMMIT,
-    expectedVersionId: process.env.EXPECTED_VERSION_ID,
     activeDeploymentPath: process.env.ACTIVE_DEPLOYMENT_FILE,
   });
   fs.writeFileSync(output, `${JSON.stringify(result, null, 2)}\n`);
-  console.log(JSON.stringify({ worker: result.worker, version: result.latest_version?.number, domain: result.domain, rows: result.row_counts, smoke: result.smoke }));
+  console.log(JSON.stringify({ worker: result.worker, version: result.active_version?.number ?? result.latest_version?.number, domain: result.domain, rows: result.row_counts, smoke: result.smoke }));
 }
 
 if (path.resolve(process.argv[1] || "") === THIS_FILE) {

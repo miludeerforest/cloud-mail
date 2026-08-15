@@ -23,7 +23,9 @@ A release is automatically classified as `hard_blocked` and reported as a GitHub
 
 Other upstream source changes are classified as `requires_review`. The schedule builds them without Cloudflare credentials, runs syntax checks and a Wrangler dry-run, and creates a review issue. It never deploys them. A reviewer must manually dispatch `deploy` from `main` with the exact release tag and full commit SHA, then approve the `production` environment.
 
-The deploy job captures the active 100%-traffic deployment and D1 Time Travel bookmark before deployment. It never streams Wrangler output into GitHub logs. After deployment it verifies that the active deployment is the candidate version, then checks bindings, custom domain, schedules, D1 required columns, `PRAGMA quick_check`, public settings API, frontend feature marker, and unauthenticated rejection. A failed smoke test promotes the exact previous active version back to production.
+The `production` environment has a required reviewer and a custom deployment-branch policy for `main`. The repository's `main` branch is intentionally not protected by a branch-rule requirement, so the post-deployment lock update can use the GitHub Contents API without bypassing unrelated branch protections.
+
+The deploy job captures the active 100%-traffic deployment and D1 Time Travel bookmark before deployment. It never streams Wrangler output into GitHub logs. After deployment it verifies the active deployment by reading the deployment allocation and the active version's immutable metadata, not merely the latest `/settings` response. It checks that the active version's deployment message contains the exact candidate SHA, then checks bindings, custom domain, schedules, D1 required columns, `PRAGMA quick_check`, public settings API, frontend feature marker, and unauthenticated rejection. A failed smoke test promotes the exact previous active version back to production.
 
 The lock file advances through the GitHub Contents API only after verification succeeds. A failed deployment therefore remains retryable and cannot silently mark an unverified release as deployed.
 
@@ -44,3 +46,14 @@ The production configuration is `ops/production/wrangler.toml`. It is copied nex
 When a release needs review, the workflow creates one deduplicated issue containing the exact candidate SHA and changed filenames. No Cloudflare deployment is attempted by the scheduled run.
 
 Worker rollback uses `wrangler versions deploy <previous-active-version-id>`, which promotes the previous immutable version without mutating it. The workflow uploads only sanitized recovery metadata: the D1 Time Travel bookmark, active deployment allocation, and verification result. It never uploads the private mail database export or raw credential-bearing logs.
+
+## Local validation rule
+
+The build/dry-run path must not have Cloudflare credentials. Run local dry-runs with both variables explicitly removed, for example:
+
+```sh
+env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID \
+  pnpm exec wrangler deploy --config wrangler.production.toml --dry-run
+```
+
+Do not assume that Wrangler's `--dry-run` is safe while credentials are present: a credentialed local run can upload preview versions or alter deployment metadata. The CI build job fails closed if either Cloudflare credential is present; only the capture, deploy, verification, and rollback steps receive the production credentials.

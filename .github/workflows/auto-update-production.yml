@@ -52,13 +52,13 @@ jobs:
       classification_json: ${{ steps.classify.outputs.classification_json }}
     steps:
       - name: Checkout automation control repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           path: control
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: "22"
 
@@ -152,13 +152,13 @@ jobs:
       issues: write
     steps:
       - name: Checkout automation control repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           path: control
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: "22"
 
@@ -195,13 +195,13 @@ jobs:
       contents: read
     steps:
       - name: Checkout automation control repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           path: control
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: "22"
 
@@ -212,17 +212,25 @@ jobs:
 
       - name: Checkout exact upstream commit
         working-directory: control
+        env:
+          CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
         run: |
           node ops/production/prepare-sources.mjs \
             --repo "$UPSTREAM_REPOSITORY" \
-            --candidate-sha "${{ needs.plan.outputs.candidate_sha }}" \
+            --candidate-sha "$CANDIDATE_SHA" \
             --output "$RUNNER_TEMP/cloud-mail-sources" \
             > "$RUNNER_TEMP/prepare-sources.json"
 
       - name: Install, build and dry-run without Cloudflare credentials
         working-directory: control
+        env:
+          CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
         run: |
           set -euo pipefail
+          if [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Build/dry-run job must not have Cloudflare credentials."
+            exit 1
+          fi
           CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
           pnpm --dir "$CANDIDATE/mail-vue" install --frozen-lockfile
           pnpm --dir "$CANDIDATE/mail-vue" run build
@@ -237,7 +245,7 @@ jobs:
           (cd "$CANDIDATE/mail-worker" && \
             pnpm exec wrangler deploy --config wrangler.production.toml --dry-run \
               --outdir "$RUNNER_TEMP/cloud-mail-dry-run" > "$RUNNER_TEMP/dry-run.log" 2>&1)
-          echo "Build and Wrangler dry-run succeeded for ${{ needs.plan.outputs.candidate_sha }}"
+          echo "Build and Wrangler dry-run succeeded for $CANDIDATE_SHA"
 
       - name: Upload only public build assets for this run
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -250,20 +258,20 @@ jobs:
   deploy:
     name: Deploy reviewed release after environment approval
     needs: [plan, build]
-    if: ${{ needs.plan.outputs.should_deploy == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy' && github.ref == 'refs/heads/main' && needs.plan.outputs.should_deploy == 'true' }}
     runs-on: ubuntu-latest
     environment: production
     permissions:
       contents: read
     steps:
       - name: Checkout automation control repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           path: control
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: "22"
 
@@ -274,10 +282,12 @@ jobs:
 
       - name: Checkout exact upstream commit
         working-directory: control
+        env:
+          CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
         run: |
           node ops/production/prepare-sources.mjs \
             --repo "$UPSTREAM_REPOSITORY" \
-            --candidate-sha "${{ needs.plan.outputs.candidate_sha }}" \
+            --candidate-sha "$CANDIDATE_SHA" \
             --output "$RUNNER_TEMP/cloud-mail-sources" \
             > "$RUNNER_TEMP/prepare-sources.json"
 
@@ -295,7 +305,14 @@ jobs:
           name: cloud-mail-dist-${{ needs.plan.outputs.candidate_sha }}
           path: ${{ runner.temp }}/cloud-mail-sources/candidate/mail-worker/dist
 
-      - name: Install dependencies and capture active recovery metadata
+      - name: Install candidate dependencies without Cloudflare credentials
+        working-directory: control
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+          pnpm --dir "$CANDIDATE/mail-worker" install --frozen-lockfile > "$RUNNER_TEMP/pnpm-install.log" 2>&1
+
+      - name: Capture active recovery metadata with Cloudflare credentials
         working-directory: control
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -303,7 +320,6 @@ jobs:
         run: |
           set -euo pipefail
           CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
-          pnpm --dir "$CANDIDATE/mail-worker" install --frozen-lockfile > "$RUNNER_TEMP/pnpm-install.log" 2>&1
           (cd "$CANDIDATE/mail-worker" && pnpm exec wrangler d1 time-travel info mail-ainima --json > "$RUNNER_TEMP/time-travel.json" 2>"$RUNNER_TEMP/time-travel.stderr")
           (cd "$CANDIDATE/mail-worker" && pnpm exec wrangler deployments status --name "$WORKER_NAME" --json > "$RUNNER_TEMP/active-before.json" 2>"$RUNNER_TEMP/active-before.stderr")
           node ops/production/select-active-deployment.mjs --input "$RUNNER_TEMP/active-before.json" > "$RUNNER_TEMP/active-before-selection.json"
@@ -314,13 +330,15 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+          CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
         run: |
           set -euo pipefail
           CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
           DEPLOY_LOG="$RUNNER_TEMP/wrangler-deploy.log"
           if ! (cd "$CANDIDATE/mail-worker" && \
             pnpm exec wrangler deploy --config wrangler.production.toml \
-              --message "reviewed upstream ${{ needs.plan.outputs.candidate_tag }} ${{ needs.plan.outputs.candidate_sha }}" \
+              --message "reviewed upstream $CANDIDATE_TAG $CANDIDATE_SHA" \
               > "$DEPLOY_LOG" 2>&1); then
             echo "Cloudflare deployment command failed; raw Wrangler output was kept out of the GitHub log."
             exit 1
@@ -345,7 +363,6 @@ jobs:
           set -euo pipefail
           CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
           ACTIVE_VERSION_ID=$(jq -r '.versionId' "$RUNNER_TEMP/active-after-selection.json")
-          export EXPECTED_VERSION_ID="$ACTIVE_VERSION_ID"
           if node ops/production/verify-production.mjs --output "$RUNNER_TEMP/verification.json"; then
             echo "Production verification passed for active version $ACTIVE_VERSION_ID."
           else
@@ -385,13 +402,13 @@ jobs:
       contents: write
     steps:
       - name: Checkout automation control repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           path: control
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: "22"
 
@@ -400,8 +417,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+          CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
         run: |
           node ops/production/record-deployment.mjs \
             --lock ops/production/upstream.lock.json \
-            --tag "${{ needs.plan.outputs.candidate_tag }}" \
-            --sha "${{ needs.plan.outputs.candidate_sha }}"
+            --tag "$CANDIDATE_TAG" \
+            --sha "$CANDIDATE_SHA"
