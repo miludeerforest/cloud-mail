@@ -1,0 +1,407 @@
+name: Auto-check cloud-mail production updates
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check only, or deploy an explicitly reviewed release"
+        required: true
+        type: choice
+        options:
+          - check
+          - deploy
+        default: check
+      release_tag:
+        description: "Exact reviewed upstream release tag (required for deploy)"
+        required: false
+        type: string
+      release_sha:
+        description: "Exact reviewed upstream commit SHA (required for deploy)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ainima-mail
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: maillab/cloud-mail
+  WORKER_NAME: ainima-mail
+  PRODUCTION_DOMAIN: ainima.de
+  D1_DATABASE_ID: b9df50ec-3b09-444e-9d69-4939b723cd91
+  KV_NAMESPACE_ID: 518725da9f1c440abe89ef14cff20b9f
+
+jobs:
+  plan:
+    name: Resolve and classify upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      candidate_tag: ${{ steps.classify.outputs.candidate_tag }}
+      candidate_sha: ${{ steps.classify.outputs.candidate_sha }}
+      baseline_tag: ${{ steps.classify.outputs.baseline_tag }}
+      baseline_sha: ${{ steps.classify.outputs.baseline_sha }}
+      changed: ${{ steps.classify.outputs.changed }}
+      decision: ${{ steps.classify.outputs.decision }}
+      should_build: ${{ steps.classify.outputs.should_build }}
+      should_deploy: ${{ steps.classify.outputs.should_deploy }}
+      classification_json: ${{ steps.classify.outputs.classification_json }}
+    steps:
+      - name: Checkout automation control repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+
+      - name: Resolve latest or explicitly requested stable release
+        id: release
+        working-directory: control
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          REQUESTED_SHA: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          args=(--lock ops/production/upstream.lock.json --output "$RUNNER_TEMP/release.json")
+          if [ -n "$REQUESTED_TAG" ]; then
+            [ -n "$REQUESTED_SHA" ] || { echo "release_sha is required when release_tag is set"; exit 1; }
+            args+=(--tag "$REQUESTED_TAG" --sha "$REQUESTED_SHA")
+          fi
+          node ops/production/resolve-release.mjs "${args[@]}"
+
+      - name: Classify release and decide whether to build or deploy
+        id: classify
+        env:
+          REQUESTED_MODE: ${{ (github.event_name == 'schedule' && 'check') || inputs.mode || 'check' }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          REQUESTED_SHA: ${{ inputs.release_sha }}
+          WORKFLOW_REF: ${{ github.ref }}
+        working-directory: control
+        run: |
+          set -euo pipefail
+          RELEASE="$RUNNER_TEMP/release.json"
+          CANDIDATE_TAG=$(jq -r '.candidate.tag' "$RELEASE")
+          CANDIDATE_SHA=$(jq -r '.candidate.sha' "$RELEASE")
+          BASELINE_TAG=$(jq -r '.baseline.tag' "$RELEASE")
+          BASELINE_SHA=$(jq -r '.baseline.sha' "$RELEASE")
+          CHANGED=$(jq -r '.changed' "$RELEASE")
+          CLASSIFICATION="$RUNNER_TEMP/classification.json"
+
+          if [ "$CHANGED" = "true" ]; then
+            node ops/production/prepare-sources.mjs \
+              --repo "$UPSTREAM_REPOSITORY" \
+              --baseline-sha "$BASELINE_SHA" \
+              --candidate-sha "$CANDIDATE_SHA" \
+              --output "$RUNNER_TEMP/cloud-mail-sources" \
+              > "$RUNNER_TEMP/prepare-sources.json"
+            BASELINE_PATH=$(jq -r '.baselinePath' "$RUNNER_TEMP/prepare-sources.json")
+            CANDIDATE_PATH=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+            node ops/production/classify-update.mjs \
+              --baseline "$BASELINE_PATH" \
+              --candidate "$CANDIDATE_PATH" \
+              --output "$CLASSIFICATION"
+          else
+            printf '%s\n' '{"decision":"no_change","blocked":false,"safeCodeOnly":false,"reasons":[],"changedFiles":[]}' > "$CLASSIFICATION"
+          fi
+
+          DECISION=$(jq -r '.decision' "$CLASSIFICATION")
+          SHOULD_BUILD=false
+          if [ "$CHANGED" = "true" ] && [ "$DECISION" != "hard_blocked" ]; then
+            SHOULD_BUILD=true
+          fi
+
+          SHOULD_DEPLOY=false
+          if [ "$REQUESTED_MODE" = "deploy" ]; then
+            [ "$WORKFLOW_REF" = "refs/heads/main" ] || { echo "deploy is allowed only from refs/heads/main"; exit 1; }
+            [ -n "$REQUESTED_TAG" ] && [ -n "$REQUESTED_SHA" ] || { echo "deploy requires release_tag and release_sha"; exit 1; }
+            [ "$REQUESTED_TAG" = "$CANDIDATE_TAG" ] && [ "$REQUESTED_SHA" = "$CANDIDATE_SHA" ] || { echo "requested tag/SHA did not resolve to the same immutable release"; exit 1; }
+            [ "$CHANGED" = "true" ] && [ "$DECISION" = "requires_review" ] || { echo "only a changed code release can be manually deployed"; exit 1; }
+            SHOULD_DEPLOY=true
+          fi
+
+          {
+            echo "candidate_tag=$CANDIDATE_TAG"
+            echo "candidate_sha=$CANDIDATE_SHA"
+            echo "baseline_tag=$BASELINE_TAG"
+            echo "baseline_sha=$BASELINE_SHA"
+            echo "changed=$CHANGED"
+            echo "decision=$DECISION"
+            echo "should_build=$SHOULD_BUILD"
+            echo "should_deploy=$SHOULD_DEPLOY"
+            echo "classification_json=$(jq -c '{decision,reasons,changedFiles}' "$CLASSIFICATION")"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "release=$CANDIDATE_TAG candidate_changed=$CHANGED decision=$DECISION build=$SHOULD_BUILD deploy=$SHOULD_DEPLOY"
+
+  report-review:
+    name: Report review or migration block
+    needs: plan
+    if: ${{ needs.plan.outputs.decision != 'no_change' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout automation control repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+
+      - name: Report one deduplicated review issue
+        working-directory: control
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+          CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
+          BASELINE_TAG: ${{ needs.plan.outputs.baseline_tag }}
+          BASELINE_SHA: ${{ needs.plan.outputs.baseline_sha }}
+          CLASSIFICATION_JSON: ${{ needs.plan.outputs.classification_json }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('node:fs');
+          fs.writeFileSync(process.env.RUNNER_TEMP + '/release.json', JSON.stringify({
+            candidate: { tag: process.env.CANDIDATE_TAG, sha: process.env.CANDIDATE_SHA },
+            baseline: { tag: process.env.BASELINE_TAG, sha: process.env.BASELINE_SHA },
+          }));
+          fs.writeFileSync(process.env.RUNNER_TEMP + '/classification.json', process.env.CLASSIFICATION_JSON);
+          NODE
+          node ops/production/report-review.mjs \
+            --release "$RUNNER_TEMP/release.json" \
+            --classification "$RUNNER_TEMP/classification.json"
+
+  build:
+    name: Build candidate without production credentials
+    needs: plan
+    if: ${{ needs.plan.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout automation control repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+
+      - name: Set up pinned pnpm
+        uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
+        with:
+          version: 9.15.9
+
+      - name: Checkout exact upstream commit
+        working-directory: control
+        run: |
+          node ops/production/prepare-sources.mjs \
+            --repo "$UPSTREAM_REPOSITORY" \
+            --candidate-sha "${{ needs.plan.outputs.candidate_sha }}" \
+            --output "$RUNNER_TEMP/cloud-mail-sources" \
+            > "$RUNNER_TEMP/prepare-sources.json"
+
+      - name: Install, build and dry-run without Cloudflare credentials
+        working-directory: control
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+          pnpm --dir "$CANDIDATE/mail-vue" install --frozen-lockfile
+          pnpm --dir "$CANDIDATE/mail-vue" run build
+          pnpm --dir "$CANDIDATE/mail-worker" install --frozen-lockfile
+          find "$CANDIDATE/mail-worker/src" -type f -name '*.js' -print0 | xargs -0 -n1 node --check
+          if node -e "const p=require(process.argv[1]); process.exit(typeof p.scripts?.test === 'string' ? 0 : 1)" "$CANDIDATE/mail-worker/package.json"; then
+            echo "Worker test script exists; the deployment-specific test command is reviewed in the candidate before production approval."
+          else
+            echo "No Worker test script declared; syntax/build checks completed."
+          fi
+          cp ops/production/wrangler.toml "$CANDIDATE/mail-worker/wrangler.production.toml"
+          (cd "$CANDIDATE/mail-worker" && \
+            pnpm exec wrangler deploy --config wrangler.production.toml --dry-run \
+              --outdir "$RUNNER_TEMP/cloud-mail-dry-run" > "$RUNNER_TEMP/dry-run.log" 2>&1)
+          echo "Build and Wrangler dry-run succeeded for ${{ needs.plan.outputs.candidate_sha }}"
+
+      - name: Upload only public build assets for this run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cloud-mail-dist-${{ needs.plan.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/cloud-mail-sources/candidate/mail-worker/dist
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy:
+    name: Deploy reviewed release after environment approval
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.should_deploy == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout automation control repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+
+      - name: Set up pinned pnpm
+        uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
+        with:
+          version: 9.15.9
+
+      - name: Checkout exact upstream commit
+        working-directory: control
+        run: |
+          node ops/production/prepare-sources.mjs \
+            --repo "$UPSTREAM_REPOSITORY" \
+            --candidate-sha "${{ needs.plan.outputs.candidate_sha }}" \
+            --output "$RUNNER_TEMP/cloud-mail-sources" \
+            > "$RUNNER_TEMP/prepare-sources.json"
+
+      - name: Restore reviewed build and production configuration
+        working-directory: control
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+          cp ops/production/wrangler.toml "$CANDIDATE/mail-worker/wrangler.production.toml"
+          mkdir -p "$CANDIDATE/mail-worker/dist"
+
+      - name: Download reviewed build assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cloud-mail-dist-${{ needs.plan.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/cloud-mail-sources/candidate/mail-worker/dist
+
+      - name: Install dependencies and capture active recovery metadata
+        working-directory: control
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+          pnpm --dir "$CANDIDATE/mail-worker" install --frozen-lockfile > "$RUNNER_TEMP/pnpm-install.log" 2>&1
+          (cd "$CANDIDATE/mail-worker" && pnpm exec wrangler d1 time-travel info mail-ainima --json > "$RUNNER_TEMP/time-travel.json" 2>"$RUNNER_TEMP/time-travel.stderr")
+          (cd "$CANDIDATE/mail-worker" && pnpm exec wrangler deployments status --name "$WORKER_NAME" --json > "$RUNNER_TEMP/active-before.json" 2>"$RUNNER_TEMP/active-before.stderr")
+          node ops/production/select-active-deployment.mjs --input "$RUNNER_TEMP/active-before.json" > "$RUNNER_TEMP/active-before-selection.json"
+          echo "Active 100% deployment captured for rollback."
+
+      - name: Deploy reviewed release without streaming Wrangler output
+        working-directory: control
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+          DEPLOY_LOG="$RUNNER_TEMP/wrangler-deploy.log"
+          if ! (cd "$CANDIDATE/mail-worker" && \
+            pnpm exec wrangler deploy --config wrangler.production.toml \
+              --message "reviewed upstream ${{ needs.plan.outputs.candidate_tag }} ${{ needs.plan.outputs.candidate_sha }}" \
+              > "$DEPLOY_LOG" 2>&1); then
+            echo "Cloudflare deployment command failed; raw Wrangler output was kept out of the GitHub log."
+            exit 1
+          fi
+          (cd "$CANDIDATE/mail-worker" && pnpm exec wrangler deployments status --name "$WORKER_NAME" --json > "$RUNNER_TEMP/active-after.json" 2>"$RUNNER_TEMP/active-after.stderr")
+          node ops/production/select-active-deployment.mjs --input "$RUNNER_TEMP/active-after.json" > "$RUNNER_TEMP/active-after-selection.json"
+          echo "Reviewed release deployed; active deployment captured."
+
+      - name: Verify exact candidate and rollback on failure
+        working-directory: control
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER_NAME: ${{ env.WORKER_NAME }}
+          PRODUCTION_DOMAIN: ${{ env.PRODUCTION_DOMAIN }}
+          D1_DATABASE_ID: ${{ env.D1_DATABASE_ID }}
+          KV_NAMESPACE_ID: ${{ env.KV_NAMESPACE_ID }}
+          EXPECTED_COMMIT: ${{ needs.plan.outputs.candidate_sha }}
+          ACTIVE_DEPLOYMENT_FILE: ${{ runner.temp }}/active-after.json
+        id: verify
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(jq -r '.candidatePath' "$RUNNER_TEMP/prepare-sources.json")
+          ACTIVE_VERSION_ID=$(jq -r '.versionId' "$RUNNER_TEMP/active-after-selection.json")
+          export EXPECTED_VERSION_ID="$ACTIVE_VERSION_ID"
+          if node ops/production/verify-production.mjs --output "$RUNNER_TEMP/verification.json"; then
+            echo "Production verification passed for active version $ACTIVE_VERSION_ID."
+          else
+            echo "Production verification failed; promoting the exact previous active version."
+            if ! (cd "$CANDIDATE/mail-worker" && \
+              pnpm exec wrangler versions deploy "$(jq -r '.versionId' "$RUNNER_TEMP/active-before-selection.json")" \
+                --name "$WORKER_NAME" --message "rollback after failed production verification" \
+                > "$RUNNER_TEMP/rollback.log" 2>&1); then
+              echo "Automatic rollback command failed; use the saved active-before metadata and Cloudflare dashboard."
+            else
+              echo "Previous active Worker version promoted."
+            fi
+            exit 1
+          fi
+
+      - name: Retain redacted recovery and verification metadata
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cloud-mail-recovery-${{ needs.plan.outputs.candidate_sha }}
+          path: |
+            ${{ runner.temp }}/time-travel.json
+            ${{ runner.temp }}/active-before.json
+            ${{ runner.temp }}/active-before-selection.json
+            ${{ runner.temp }}/active-after.json
+            ${{ runner.temp }}/active-after-selection.json
+            ${{ runner.temp }}/verification.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  record-deployment:
+    name: Record verified immutable production lock
+    needs: [plan, deploy]
+    if: ${{ needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout automation control repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+
+      - name: Record lock through GitHub Contents API
+        working-directory: control
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node ops/production/record-deployment.mjs \
+            --lock ops/production/upstream.lock.json \
+            --tag "${{ needs.plan.outputs.candidate_tag }}" \
+            --sha "${{ needs.plan.outputs.candidate_sha }}"

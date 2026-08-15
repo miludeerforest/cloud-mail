@@ -1,0 +1,40 @@
+# Canonical production configuration.
+# The workflow copies this file to <candidate>/mail-worker/wrangler.production.toml
+# before invoking Wrangler, so these paths are relative to mail-worker/.
+name = "ainima-mail"
+main = "src/index.js"
+compatibility_date = "2025-06-04"
+keep_vars = true
+
+# Keep the existing Dashboard-managed jwt_secret. Its value must never be committed.
+[vars]
+admin = "redkaytop@ainima.de"
+domain = ["ainima.de", "gimina.de", "kepigcat.de"]
+
+[observability]
+enabled = true
+
+[[routes]]
+pattern = "ainima.de"
+custom_domain = true
+
+[[d1_databases]]
+binding = "db"
+database_name = "mail-ainima"
+database_id = "b9df50ec-3b09-444e-9d69-4939b723cd91"
+
+[[kv_namespaces]]
+binding = "kv"
+id = "518725da9f1c440abe89ef14cff20b9f"
+
+[ai]
+binding = "ai"
+
+[assets]
+binding = "assets"
+directory = "./dist"
+not_found_handling = "single-page-application"
+run_worker_first = true
+
+[triggers]
+crons = ["*/30 * * * *", "0 16 * * *"]

@@ -1,0 +1,11 @@
+{
+  "upstreamRepository": "maillab/cloud-mail",
+  "baselineTag": "v3.0.0",
+  "baselineCommit": "e68099edb3dc59c4064ccdcab663f79a6e0ededc",
+  "workerName": "ainima-mail",
+  "productionDomain": "ainima.de",
+  "d1DatabaseName": "mail-ainima",
+  "d1DatabaseId": "b9df50ec-3b09-444e-9d69-4939b723cd91",
+  "kvNamespaceId": "518725da9f1c440abe89ef14cff20b9f",
+  "notes": "Production baseline after the audited v3.0.0 deployment. The fork is an automation control repository; production source is checked out from this immutable upstream commit."
+}
